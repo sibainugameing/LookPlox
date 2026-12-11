@@ -1,5 +1,6 @@
 mod platform;
 
+mod actions;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher};
 use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection};
@@ -1931,7 +1932,11 @@ pub fn run() {
       remove_index_root,
       search_files,
       get_file_previews,
-      open_path
+      open_path,
+      actions::list_open_with,
+      actions::open_with,
+      actions::reveal_path,
+      actions::get_file_info
     ])
     .run(tauri::generate_context!())
     .expect("error while running LookPlox");

@@ -2,6 +2,10 @@
 
 Fast local file search and indexing application.
 
+## このアプリについて
+
+LookPloxは、ファイルやアプリを名前ですばやく探して開くためのローカル検索ランチャーです。検索対象は自分で選んだフォルダと、インストール済みのアプリ（`@`）です。インデックスは端末内に作られ、ファイルの中身はアップロードされません。
+
 ## Platform support
 
 - macOS
@@ -33,6 +37,10 @@ OS-specific application discovery, application launching, application-container 
 7. Preview supported image files and native application icons where the platform implementation supports them.
 8. Open the selected file.
 9. Show the search window with a global shortcut.
+
+## Result actions
+
+On macOS, press `Command + Enter`, `Command + click`, or right-click a result to open it with another app, view its info, reveal it in Finder, or copy its path.
 
 ## Development
 

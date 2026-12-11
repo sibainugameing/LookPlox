@@ -4,6 +4,8 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
   import { open } from "@tauri-apps/plugin-dialog";
+  import ActionMenu from "./ActionMenu.svelte";
+  import appIcon from "./assets/icon.png";
 
   type SearchResult = {
     name: string;
@@ -896,7 +898,32 @@
     }
   }
 
+  let actionTarget: SearchResult | null = null;
+
+  async function showActions(result: SearchResult) {
+    actionTarget = result;
+    await windowHandle.setSize(new LogicalSize(760, 440));
+    await centerWindowSlightlyAbove();
+  }
+
+  async function closeActions() {
+    actionTarget = null;
+    await resizeSearchWindow(results.length, Boolean(searchSuggestion));
+    await tick();
+    input?.focus();
+  }
+
   async function handleKeydown(event: KeyboardEvent) {
+    if (actionTarget) {
+      return;
+    }
+
+    if (event.key === "Enter" && event.metaKey && viewMode === "search" && results[selected]) {
+      event.preventDefault();
+      await showActions(results[selected]);
+      return;
+    }
+
     if (event.key === "Escape") {
       event.preventDefault();
       await hideSearchWindow();
@@ -984,6 +1011,7 @@
 
         unlistenFocus = await windowHandle.onFocusChanged(async ({ payload }) => {
           if (!payload) {
+            if (settings.hideOnBlur) actionTarget = null;
             if (!setupMode && viewMode === "search" && !folderPickerOpen && settings.hideOnBlur) {
               await windowHandle.hide();
             }
@@ -1650,7 +1678,15 @@
 
       <div class="settings-section settings-about">
         <div class="settings-section-heading">
-          <span>About</span>
+          <span>このアプリについて</span>
+        </div>
+        <div style="display: flex; gap: 12px; align-items: center; margin-bottom: 10px;">
+          <img src={appIcon} alt="" width="72" height="72" />
+          <div class="settings-copy">
+            <span class="settings-title">LookPlox</span>
+            <span class="settings-description">Mac内のファイルやアプリを、名前ですばやく探して開くためのランチャーです。Option + Space でいつでも呼び出せます。</span>
+            <span class="settings-description">検索するのは、あなたが選んだフォルダと、インストール済みのアプリ（@）です。インデックスはこのMacの中に作られ、ファイルの中身がアップロードされることはありません。</span>
+          </div>
         </div>
         <div class="about-row">
           <span>Version</span>
@@ -1742,7 +1778,14 @@
       </button>
     </div>
 
-    {#if commandMatches.length > 0}
+    {#if actionTarget}
+      <ActionMenu
+        target={actionTarget}
+        onopen={() => { const t = actionTarget; actionTarget = null; if (t) void openResult(t); }}
+        onclose={closeActions}
+        ondone={() => { actionTarget = null; void hideSearchWindow(); }}
+      />
+    {:else if commandMatches.length > 0}
       <section class="results commands" aria-label="Commands">
         {#each commandMatches as item, index}
           <button
@@ -1766,7 +1809,8 @@
             class:selected={index === selected}
             class="result"
             type="button"
-            onclick={() => openResult(result)}
+            onclick={(event) => (event.metaKey ? showActions(result) : openResult(result))}
+            oncontextmenu={(event) => { event.preventDefault(); selected = index; void showActions(result); }}
           >
             <span class:folder-icon={result.is_dir} class:file-icon={!result.is_dir} class="icon" aria-hidden="true">
               {#if result.preview}
