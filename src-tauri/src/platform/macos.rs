@@ -118,7 +118,7 @@ pub(crate) fn discover_applications() -> Vec<ApplicationEntry> {
   if entries.is_empty() {
     entries = fallback;
   } else {
-    let mut seen = entries
+    let mut seen: std::collections::HashSet<PathBuf> = entries
       .iter()
       .map(|entry| entry.path.clone())
       .collect();
