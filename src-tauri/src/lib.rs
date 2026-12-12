@@ -1858,6 +1858,9 @@ pub fn run() {
       let indexing = Arc::clone(&indexing);
       let initialized = Arc::clone(&initialized);
       move |app| {
+        #[cfg(target_os = "macos")]
+        set_macos_menu(app.handle())?;
+
         let data_dir = app.path().app_data_dir()?;
         std::fs::create_dir_all(&data_dir)?;
 
@@ -1967,4 +1970,52 @@ mod tests {
     assert!(name.contains("safari"));
     assert!(!name.contains(".app"));
   }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_menu(app: &AppHandle) -> tauri::Result<()> {
+  use tauri::menu::{AboutMetadataBuilder, Menu, PredefinedMenuItem, Submenu};
+
+  let about = AboutMetadataBuilder::new()
+    .name(Some("LookPlox"))
+    .version(Some(env!("CARGO_PKG_VERSION")))
+    .comments(Some(
+      "Mac内のファイルやアプリを、名前ですばやく探して開くためのランチャーです。\
+       Option + Space でいつでも呼び出せます。\n\
+       検索するのは、選んだフォルダと、インストール済みのアプリ（@）です。\
+       インデックスはこのMacの中に作られ、ファイルの中身がアップロードされることはありません。",
+    ))
+    .icon(app.default_window_icon().cloned())
+    .build();
+
+  let app_menu = Submenu::with_items(
+    app,
+    "LookPlox",
+    true,
+    &[
+      &PredefinedMenuItem::about(app, Some("LookPloxについて"), Some(about))?,
+      &PredefinedMenuItem::separator(app)?,
+      &PredefinedMenuItem::hide(app, None)?,
+      &PredefinedMenuItem::hide_others(app, None)?,
+      &PredefinedMenuItem::show_all(app, None)?,
+      &PredefinedMenuItem::separator(app)?,
+      &PredefinedMenuItem::quit(app, None)?,
+    ],
+  )?;
+  let edit_menu = Submenu::with_items(
+    app,
+    "編集",
+    true,
+    &[
+      &PredefinedMenuItem::undo(app, None)?,
+      &PredefinedMenuItem::redo(app, None)?,
+      &PredefinedMenuItem::separator(app)?,
+      &PredefinedMenuItem::cut(app, None)?,
+      &PredefinedMenuItem::copy(app, None)?,
+      &PredefinedMenuItem::paste(app, None)?,
+      &PredefinedMenuItem::select_all(app, None)?,
+    ],
+  )?;
+  app.set_menu(Menu::with_items(app, &[&app_menu, &edit_menu])?)?;
+  Ok(())
 }
