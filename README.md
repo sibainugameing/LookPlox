@@ -38,6 +38,10 @@ OS-specific application discovery, application launching, application-container 
 8. Open the selected file.
 9. Show the search window with a global shortcut.
 
+## Search
+
+Queries are normalized before matching, so full-width characters (`＠`, `ＳＡＦ`), half-width kana, hiragana/katakana, case, and accents all match each other. Results are ranked by exact/prefix/word-boundary match, applications, path depth, and how often you open them. Application search (`@`) also accepts initials (`vsc`) and skipped letters (`chrm`).
+
 ## Result actions
 
 On macOS, press `Command + Enter`, `Command + click`, or right-click a result to open it with another app, view its info, reveal it in Finder, or copy its path.

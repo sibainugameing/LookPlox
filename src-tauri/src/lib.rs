@@ -1,6 +1,7 @@
 mod platform;
 
 mod actions;
+mod ranking;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher};
 use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection};
@@ -24,6 +25,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use walkdir::WalkDir;
 
+use ranking::{fold, grams, rank, terms, Candidate, UsageStore};
 use platform::{
   application_extension_trimmed, bytes_to_data_url, configure_main_window,
   create_application_preview, discover_applications, is_application_container,
@@ -347,13 +349,15 @@ pub struct IndexingStatus {
   pub error: Option<String>,
 }
 
-const INDEX_VERSION: &str = "5";
+const INDEX_VERSION: &str = "6";
 
 pub struct SearchEngine {
   index: Index,
   reader: IndexReader,
   writer: Mutex<IndexWriter>,
   name_field: Field,
+  fold_field: Field,
+  usage: UsageStore,
   path_field: Field,
   is_dir_field: Field,
   application_cache: Mutex<ApplicationCache>,
@@ -394,11 +398,11 @@ impl SearchEngine {
         .set_tokenizer("filename_ngram")
         .set_index_option(IndexRecordOption::Basic);
 
-      let name_options = TextOptions::default()
-        .set_indexing_options(name_indexing)
-        .set_stored();
+      let name_options = TextOptions::default().set_indexing_options(name_indexing);
 
-      schema_builder.add_text_field("name", name_options);
+      // name: 表示用に保存だけする / name_fold: 正規化した名前を検索用にn-gram索引する
+      schema_builder.add_text_field("name", STORED);
+      schema_builder.add_text_field("name_fold", name_options);
       schema_builder.add_text_field("path", STRING | STORED);
       schema_builder.add_bool_field("is_dir", STORED);
 
@@ -409,6 +413,11 @@ impl SearchEngine {
       .schema()
       .get_field("name")
       .map_err(|_| tantivy::TantivyError::InvalidArgument("Missing name field".into()))?;
+
+    let fold_field = index
+      .schema()
+      .get_field("name_fold")
+      .map_err(|_| tantivy::TantivyError::InvalidArgument("Missing name_fold field".into()))?;
 
     let path_field = index
       .schema()
@@ -434,10 +443,20 @@ impl SearchEngine {
       reader,
       writer: Mutex::new(writer),
       name_field,
+      fold_field,
+      usage: UsageStore::new(),
       path_field,
       is_dir_field,
       application_cache: Mutex::new(ApplicationCache::new()),
     })
+  }
+
+  pub fn attach_usage(&self, path: PathBuf) {
+    self.usage.attach(path);
+  }
+
+  pub fn record_open(&self, path: &str) {
+    self.usage.record(path);
   }
 
   pub fn clear(&self) -> tantivy::Result<()> {
@@ -479,6 +498,7 @@ impl SearchEngine {
 
     writer.add_document(doc!(
       self.name_field => name.to_string(),
+      self.fold_field => fold(name),
       self.path_field => path_string,
       self.is_dir_field => is_dir,
     ))?;
@@ -596,291 +616,203 @@ impl SearchEngine {
     limit: usize,
     applications_only: bool,
   ) -> Result<SearchResponse, String> {
-    let normalized = query.trim().to_lowercase();
-    if normalized.is_empty() {
-      return Ok(SearchResponse {
-        results: Vec::new(),
-        suggestion: None,
-      });
+    let folded = fold(query);
+    let search_terms = terms(&folded);
+    if search_terms.is_empty() {
+      return Ok(SearchResponse { results: Vec::new(), suggestion: None });
     }
+
+    let requested_limit = limit.clamp(1, 50);
+    let mut ranked: Vec<(i64, SearchResult)> = Vec::new();
 
     if applications_only {
-      let requested_limit = limit.clamp(1, 50);
-      let entries = self.application_entries();
-
-      let mut matched = entries
-        .iter()
-        .filter(|entry| {
-          let comparable = application_extension_trimmed(&entry.name).to_lowercase();
-          comparable.contains(&normalized) || entry.name.to_lowercase().contains(&normalized)
-        })
-        .map(|entry| SearchResult {
-          name: entry.name.clone(),
-          path: entry.path.to_string_lossy().into_owned(),
-          is_dir: false,
-          preview: None,
-        })
-        .collect::<Vec<_>>();
-
-      matched.sort_by(|left, right| {
-        let left_name = application_extension_trimmed(&left.name).to_lowercase();
-        let right_name = application_extension_trimmed(&right.name).to_lowercase();
-
-        let left_prefix = left_name.starts_with(&normalized);
-        let right_prefix = right_name.starts_with(&normalized);
-
-        right_prefix
-          .cmp(&left_prefix)
-          .then_with(|| left_name.cmp(&right_name))
-          .then_with(|| left.path.cmp(&right.path))
-      });
-
-      matched.truncate(requested_limit);
-
-      let suggestion = if matched.is_empty() {
-        let mut best: Option<(usize, usize, String)> = None;
-
-        for entry in &entries {
-          let comparable = application_extension_trimmed(&entry.name).to_lowercase();
-          let distance = edit_distance(&normalized, &comparable);
-          let length_gap =
-            comparable.chars().count().abs_diff(normalized.chars().count());
-          let max_distance = match normalized.chars().count() {
-            0..=4 => 1,
-            5..=7 => 2,
-            _ => (normalized.chars().count() / 3).max(2),
-          };
-
-          if distance > max_distance {
-            continue;
-          }
-
-          let candidate = (distance, length_gap, entry.name.clone());
-
-          if best
-            .as_ref()
-            .map(|current| {
-              candidate.0 < current.0
-                || (candidate.0 == current.0 && candidate.1 < current.1)
-            })
-            .unwrap_or(true)
-          {
-            best = Some(candidate);
-          }
+      for entry in self.application_entries() {
+        let path = entry.path.to_string_lossy().into_owned();
+        let candidate = Candidate { name: &entry.name, path: &path, is_dir: false, is_app: true };
+        if let Some(score) = rank(
+          &search_terms,
+          &candidate,
+          application_extension_trimmed,
+          self.usage.get(&path),
+          true,
+        ) {
+          ranked.push((
+            score,
+            SearchResult { name: entry.name.clone(), path, is_dir: false, preview: None },
+          ));
         }
+      }
+    } else {
+      let clauses: Vec<Box<dyn Query>> = search_terms
+        .iter()
+        .flat_map(|term| grams(term, 1, 8))
+        .map(|gram| {
+          Box::new(TermQuery::new(
+            Term::from_field_text(self.fold_field, &gram),
+            IndexRecordOption::Basic,
+          )) as Box<dyn Query>
+        })
+        .collect();
 
-        best.map(|(_, _, name)| name)
+      if clauses.is_empty() {
+        return Ok(SearchResponse { results: Vec::new(), suggestion: None });
+      }
+
+      let parsed: Box<dyn Query> = if clauses.len() == 1 {
+        clauses.into_iter().next().expect("search term exists")
       } else {
-        None
+        Box::new(BooleanQuery::intersection(clauses))
       };
 
-      return Ok(SearchResponse {
-        results: matched,
-        suggestion,
-      });
-    }
-
-    let mut analyzer = self
-      .index
-      .tokenizers()
-      .get("filename_ngram")
-      .ok_or_else(|| "Search tokenizer is unavailable.".to_string())?;
-
-    let mut stream = analyzer.token_stream(&normalized);
-    let mut tokens = Vec::<String>::new();
-
-    stream.process(&mut |token| {
-      if !token.text.is_empty() && !tokens.iter().any(|item| item == &token.text) {
-        tokens.push(token.text.clone());
-      }
-    });
-
-    if tokens.is_empty() {
-      return Ok(SearchResponse {
-        results: Vec::new(),
-        suggestion: None,
-      });
-    }
-
-    let clauses: Vec<Box<dyn Query>> = tokens
-      .iter()
-      .map(|token| {
-        Box::new(TermQuery::new(
-          Term::from_field_text(self.name_field, token),
-          IndexRecordOption::Basic,
-        )) as Box<dyn Query>
-      })
-      .collect();
-
-    let parsed: Box<dyn Query> = if clauses.len() == 1 {
-      clauses.into_iter().next().expect("search term exists")
-    } else {
-      Box::new(BooleanQuery::intersection(clauses))
-    };
-
-    // Application filtering is done against the stored filesystem path below.
-    // Do not use a Tantivy regex query here: the path field is intentionally
-    // optimized for exact path deletion, while the application check is a
-    // platform-specific filesystem rule.
-    let searcher = self.reader.searcher();
-    let requested_limit = limit.clamp(1, 50);
-    let candidate_limit = (requested_limit * 50).clamp(100, 1000);
-
-    let top_docs = searcher
-      .search(&parsed, &TopDocs::with_limit(candidate_limit).order_by_score())
-      .map_err(|error| error.to_string())?;
-
-    let mut results = Vec::with_capacity(requested_limit);
-
-    for (_, address) in top_docs {
-      let doc: TantivyDocument = searcher
-        .doc::<TantivyDocument>(address)
+      // 候補はn-gramの一致で集め、順位は自前のスコアで決め直す。
+      let searcher = self.reader.searcher();
+      let candidate_limit = (requested_limit * 200).clamp(1000, 5000);
+      let top_docs = searcher
+        .search(&parsed, &TopDocs::with_limit(candidate_limit).order_by_score())
         .map_err(|error| error.to_string())?;
 
-      let name = doc
-        .get_first(self.name_field)
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_owned();
+      for (_, address) in top_docs {
+        let doc: TantivyDocument = searcher
+          .doc::<TantivyDocument>(address)
+          .map_err(|error| error.to_string())?;
 
-      let path = doc
-        .get_first(self.path_field)
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_owned();
+        let name = doc.get_first(self.name_field).and_then(|v| v.as_str()).unwrap_or_default();
+        let path = doc.get_first(self.path_field).and_then(|v| v.as_str()).unwrap_or_default();
+        let is_dir = doc.get_first(self.is_dir_field).and_then(|v| v.as_bool()).unwrap_or(false);
 
-      let is_dir = doc
-        .get_first(self.is_dir_field)
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+        if name.is_empty() || path.is_empty() {
+          continue;
+        }
 
-      if applications_only && !is_application_path(Path::new(&path)) {
-        continue;
-      }
-
-      if !name.is_empty()
-        && !path.is_empty()
-        && name.to_lowercase().contains(&normalized)
-      {
-        results.push(SearchResult {
+        let candidate = Candidate {
           name,
           path,
           is_dir,
-          preview: None,
-        });
+          is_app: is_application_path(Path::new(path)),
+        };
 
-        if results.len() >= requested_limit {
-          break;
+        if let Some(score) = rank(
+          &search_terms,
+          &candidate,
+          application_extension_trimmed,
+          self.usage.get(path),
+          false,
+        ) {
+          ranked.push((
+            score,
+            SearchResult { name: name.to_owned(), path: path.to_owned(), is_dir, preview: None },
+          ));
         }
       }
     }
 
+    ranked.sort_by(|left, right| {
+      right
+        .0
+        .cmp(&left.0)
+        .then_with(|| left.1.name.cmp(&right.1.name))
+        .then_with(|| left.1.path.cmp(&right.1.path))
+    });
+    ranked.truncate(requested_limit);
+
+    let results: Vec<SearchResult> = ranked.into_iter().map(|(_, result)| result).collect();
     let suggestion = if results.is_empty() {
-      self.suggest(&normalized, applications_only)?
+      self.suggest(&folded, applications_only)?
     } else {
       None
     };
 
-    Ok(SearchResponse {
-      results,
-      suggestion,
-    })
+    Ok(SearchResponse { results, suggestion })
   }
 
-  fn suggest(&self, query: &str, applications_only: bool) -> Result<Option<String>, String> {
-    let normalized = query.trim().to_lowercase();
-    if normalized.chars().count() < 2 {
+  fn suggest(&self, folded: &str, applications_only: bool) -> Result<Option<String>, String> {
+    let query = terms(folded).join(" ");
+    let length = query.chars().count();
+    if length < 2 {
       return Ok(None);
     }
 
-    let mut analyzer = self
-      .index
-      .tokenizers()
-      .get("filename_ngram")
-      .ok_or_else(|| "Search tokenizer is unavailable.".to_string())?;
-
-    let mut stream = analyzer.token_stream(&normalized);
-    let mut tokens = Vec::<String>::new();
-
-    stream.process(&mut |token| {
-      if token.text.chars().count() >= 2
-        && token.text.chars().count() <= 4
-        && !tokens.iter().any(|item| item == &token.text)
-      {
-        tokens.push(token.text.clone());
-      }
-    });
-
-    if tokens.is_empty() {
-      return Ok(None);
-    }
-
-    let clauses: Vec<Box<dyn Query>> = tokens
-      .iter()
-      .map(|token| {
-        Box::new(TermQuery::new(
-          Term::from_field_text(self.name_field, token),
-          IndexRecordOption::Basic,
-        )) as Box<dyn Query>
-      })
-      .collect();
-
-    let parsed: Box<dyn Query> = Box::new(BooleanQuery::union(clauses));
-
-    let searcher = self.reader.searcher();
-    let candidates = searcher
-      .search(&parsed, &TopDocs::with_limit(200).order_by_score())
-      .map_err(|error| error.to_string())?;
-
-    let max_distance = match normalized.chars().count() {
+    let max_distance = match length {
       0..=4 => 1,
       5..=7 => 2,
-      _ => (normalized.chars().count() / 3).max(2),
+      _ => (length / 3).max(2),
     };
+
+    let mut names: Vec<String> = Vec::new();
+
+    if applications_only {
+      names.extend(self.application_entries().into_iter().map(|entry| entry.name));
+    } else {
+      let clauses: Vec<Box<dyn Query>> = grams(&query, 2, 3)
+        .iter()
+        .map(|gram| {
+          Box::new(TermQuery::new(
+            Term::from_field_text(self.fold_field, gram),
+            IndexRecordOption::Basic,
+          )) as Box<dyn Query>
+        })
+        .collect();
+
+      if clauses.is_empty() {
+        return Ok(None);
+      }
+
+      let parsed: Box<dyn Query> = Box::new(BooleanQuery::union(clauses));
+      let searcher = self.reader.searcher();
+      let candidates = searcher
+        .search(&parsed, &TopDocs::with_limit(200).order_by_score())
+        .map_err(|error| error.to_string())?;
+
+      for (_, address) in candidates {
+        let doc: TantivyDocument = searcher
+          .doc::<TantivyDocument>(address)
+          .map_err(|error| error.to_string())?;
+        if let Some(name) = doc.get_first(self.name_field).and_then(|v| v.as_str()) {
+          names.push(name.to_owned());
+        }
+      }
+    }
 
     let mut best: Option<(usize, usize, String)> = None;
 
-    for (_, address) in candidates {
-      let doc: TantivyDocument = searcher
-        .doc::<TantivyDocument>(address)
-        .map_err(|error| error.to_string())?;
+    for name in names {
+      // 拡張子を除いた名前全体と、名前に含まれる各単語（"safari-notes" の "safari" など）を比べる
+      let trimmed = application_extension_trimmed(&name);
+      let stem = if applications_only {
+        trimmed
+      } else {
+        Path::new(trimmed)
+          .file_stem()
+          .and_then(|value| value.to_str())
+          .unwrap_or(trimmed)
+      };
 
-      let name = doc
-        .get_first(self.name_field)
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_owned();
-
-      let path = doc
-        .get_first(self.path_field)
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_owned();
-
-      if name.is_empty() || path.is_empty() {
-        continue;
+      let mut options: Vec<&str> = vec![stem];
+      if !query.contains(' ') {
+        options.extend(
+          stem
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() >= 2 && *word != stem),
+        );
       }
 
-      if applications_only && !is_application_path(Path::new(&path)) {
-        continue;
-      }
+      for option in options {
+        let comparable = fold(option);
+        let distance = edit_distance(&query, &comparable);
+        if distance > max_distance {
+          continue;
+        }
 
-      let comparable = application_extension_trimmed(&name).to_lowercase();
-      let distance = edit_distance(&normalized, &comparable);
+        let length_gap = comparable.chars().count().abs_diff(length);
+        let candidate = (distance, length_gap, option.to_owned());
 
-      if distance > max_distance {
-        continue;
-      }
-
-      let length_gap = comparable.chars().count().abs_diff(normalized.chars().count());
-      let candidate = (distance, length_gap, name);
-
-      if best
-        .as_ref()
-        .map(|current| candidate.0 < current.0 || (candidate.0 == current.0 && candidate.1 < current.1))
-        .unwrap_or(true)
-      {
-        best = Some(candidate);
+        if best
+          .as_ref()
+          .map(|current| candidate.0 < current.0 || (candidate.0 == current.0 && candidate.1 < current.1))
+          .unwrap_or(true)
+        {
+          best = Some(candidate);
+        }
       }
     }
 
@@ -1797,14 +1729,16 @@ fn search_files(
 }
 
 #[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
+fn open_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
   let path_ref = Path::new(&path);
 
   if !path_ref.exists() {
     return Err(format!("Path does not exist: {path}"));
   }
 
-  platform_open_path(path_ref)
+  platform_open_path(path_ref)?;
+  state.engine.record_open(&path);
+  Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1876,6 +1810,7 @@ pub fn run() {
         }
 
         let engine = Arc::new(SearchEngine::open(&index_dir)?);
+        engine.attach_usage(data_dir.join("usage.json"));
 
         let roots = read_roots(app.handle())?;
         let is_initialized =
@@ -1949,6 +1884,81 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lookplox-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn search_end_to_end_handles_width_kana_and_ranking() {
+    let root = temp_dir("e2e");
+    let files = ["Safari-notes.txt", "my-safari.txt", "レポート最終.txt", "Report_2024.pdf", "ｶﾞｲﾄﾞ.md"];
+    for name in files {
+      std::fs::write(root.join(name), b"x").unwrap();
+    }
+    std::fs::create_dir_all(root.join("node_modules")).unwrap();
+    std::fs::write(root.join("node_modules").join("safari.txt"), b"x").unwrap();
+
+    let engine = SearchEngine::open(&root.join("index")).unwrap();
+    for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
+      if !entry.path().starts_with(root.join("index")) {
+        engine.upsert_path(entry.path()).unwrap();
+      }
+    }
+    engine.commit().unwrap();
+
+    let names = |query: &str| -> Vec<String> {
+      engine.search(query, 10, false).unwrap().results.into_iter().map(|r| r.name).collect()
+    };
+
+    // 全角の英字でも、前方一致が前に来る
+    let safari = names("ＳＡＦＡＲＩ");
+    assert_eq!(safari.first().map(String::as_str), Some("Safari-notes.txt"));
+    assert!(safari.contains(&"my-safari.txt".to_string()));
+    // node_modules 内は後ろに回る
+    assert_eq!(safari.last().map(String::as_str), Some("safari.txt"));
+    // カタカナをひらがなで、半角カナを全角かなで探せる
+    assert_eq!(names("れぽーと"), vec!["レポート最終.txt"]);
+    assert_eq!(names("がいど"), vec!["ｶﾞｲﾄﾞ.md"]);
+    // 複数語（順不同）
+    assert_eq!(names("2024 report"), vec!["Report_2024.pdf"]);
+    // 一致なしのときは候補を出す
+    let miss = engine.search("safarj", 10, false).unwrap();
+    assert!(miss.results.is_empty());
+    assert_eq!(miss.suggestion.map(|s| s.to_lowercase()).as_deref(), Some("safari"));
+
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn usage_boosts_opened_files() {
+    let root = temp_dir("usage");
+    for name in ["alpha-one.txt", "alpha-two.txt"] {
+      std::fs::write(root.join(name), b"x").unwrap();
+    }
+    let engine = SearchEngine::open(&root.join("index")).unwrap();
+    engine.attach_usage(root.join("usage.json"));
+    for name in ["alpha-one.txt", "alpha-two.txt"] {
+      engine.upsert_path(&root.join(name)).unwrap();
+    }
+    engine.commit().unwrap();
+
+    let first = |e: &SearchEngine| e.search("alpha", 5, false).unwrap().results[0].name.clone();
+    assert_eq!(first(&engine), "alpha-one.txt");
+    engine.record_open(&root.join("alpha-two.txt").to_string_lossy());
+    assert_eq!(first(&engine), "alpha-two.txt");
+
+    // 再起動しても履歴が残る（書き込みロックを手放してから開き直す）
+    drop(engine);
+    let reopened = SearchEngine::open(&root.join("index")).unwrap();
+    reopened.attach_usage(root.join("usage.json"));
+    assert_eq!(first(&reopened), "alpha-two.txt");
+
+    let _ = std::fs::remove_dir_all(&root);
+  }
 
   #[test]
   fn edit_distance_handles_exact_and_single_edit() {

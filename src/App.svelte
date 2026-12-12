@@ -763,12 +763,17 @@
     await windowHandle.hide();
   }
 
+  // 全角の＠／・英数字・スペースなどを半角に揃える（NFKC）
+  function normalizeInput(value: string) {
+    return value.normalize("NFKC").trim();
+  }
+
   function normalizedCommandQuery(value: string) {
-    return value.trim().replace(/^／/, "/");
+    return normalizeInput(value);
   }
 
   function normalizedApplicationQuery(value: string) {
-    return value.trim().replace(/^＠/, "@");
+    return normalizeInput(value);
   }
 
   function isCommandQuery(value: string) {
@@ -851,7 +856,7 @@
 
     const currentRequest = ++requestId;
     query = isApplicationQuery(query)
-      ? query.trim().replace(/^＠/, "@").slice(0, 1) + searchSuggestion
+      ? normalizeInput(query).slice(0, 1) + searchSuggestion
       : searchSuggestion;
     searchSuggestion = "";
     selected = 0;
@@ -914,6 +919,11 @@
   }
 
   async function handleKeydown(event: KeyboardEvent) {
+    // 日本語入力の変換中（確定のEnterや候補選択の矢印）は何もしない
+    if (event.isComposing || event.keyCode === 229) {
+      return;
+    }
+
     if (actionTarget) {
       return;
     }
@@ -1733,7 +1743,7 @@
       <div class="command-help-list">
         <div class="command-help-row application-help-row">
           <span class="command-name">@</span>
-          <span class="command-description">Search applications only, for example @Safari</span>
+          <span class="command-description">Search applications only, for example @Safari (full-width ＠ also works)</span>
         </div>
         {#each COMMANDS as item}
           <button class="command-help-row" type="button" onclick={() => executeCommand(item.command)}>
